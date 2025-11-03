@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Carbon Tracker — Standalone (No Build)</title>
+  <style>
+    html,body{margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,'Helvetica Neue',Arial,'Noto Sans',sans-serif;background:#f8fafc;color:#111827}
+    #root{min-height:100vh}
+    /* basic keyframes once, used by leaves & toasts */
+    @keyframes fall{to{transform:translateY(110vh) rotate(20deg);opacity:.9}}
+    .leaf{position:absolute;top:-40px;animation:fall linear infinite;opacity:.18;font-size:22px}
+    .toast-pop{animation:slideUp .2s ease}
+    @keyframes slideUp{from{transform:translateY(8px);opacity:0}to{transform:translateY(0);opacity:1}}
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- React 18 + ReactDOM UMD -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <!-- Babel for inline JSX (dev-only) -->
+  <script src="https://unpkg.com/@babel/standalone@7.25.7/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useEffect, useMemo, useRef, useState } = React;
+
+    // ---------- Utility ----------
+    const STORAGE_KEY = "cft_activities_v1";
+    const STREAK_KEY  = "cft_streak_v1";   // {count:number, last:string(yyyy-mm-dd)}
+    const BADGES_KEY  = "cft_badges_v1";   // { [badgeId]: true }
+    const CHALLENGE_KEY = "cft_challenge_v1"; // { title, weekStart, done }
+    const CARE_KEY = "cft_care_v1";       // { weekStart, tasks:{ water,protect,photo } }
+    const QUEST_KEY = "cft_quests_v1";     // { date:'yyyy-mm-dd', tasks:{carFree,plantMeal,offPeak}}
+
+    const fmt = (n) => new Intl.NumberFormat().format(Math.round(n * 100) / 100);
+    const todayStr = () => new Date().toISOString().slice(0,10);
+    const isoToDate = (s) => new Date(s + 'T00:00:00');
+    const startOfWeek = (d=new Date()) => { const x=new Date(d); const day=x.getDay(); const diff=(day+6)%7; x.setDate(x.getDate()-diff); x.setHours(0,0,0,0); return x.toISOString().slice(0,10); };
+    const uuid = () => (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : ('id_'+Math.random().toString(36).slice(2)));
+
+    // CSV parser (simple; no quoted commas)
+    function parseCSV(text){
+      const [header, ...rows] = text.trim().split(/\r?\n/);
+      const keys = header.split(',').map(s=>s.trim());
+      return rows.filter(Boolean).map(r=>{
+        const vals = r.split(',');
+        const obj = {}; keys.forEach((k,i)=> obj[k] = (vals[i]||"").trim());
+        return obj;
+      });
+    }
+
+    // Emission factors (demo values)
+    const EMISSION_FACTORS = {
+      transport: { car_km: 0.121, flight_km: 0.155, bus_km: 0.089, rail_km: 0.041 },
+      energy:    { electricity_kwh: 0.42, gas_therm: 5.3 },
+      food:      { beef_serving: 6.9, dairy_serving: 1.2, veg_serving: 0.3 },
+      purchase:  { electronics_usd: 0.4, apparel_usd: 0.25 }
+    };
+
+    const CATEGORY_META = {
+      transport: { label: "Transport" },
+      energy:    { label: "Home Energy" },
+      food:      { label: "Food" },
+      purchase:  { label: "Purchases" },
+    };
+
+    // ---------- Trees & Care Rewards ----------
+    const TREE_KG_PER_TREE = 100; // 1 tree per 100 kg CO2e saved vs budget
+    const CARE_TASKS = [
+      { id: 'water',  label: 'Water saplings',           bonusKg: 20 },
+      { id: 'protect',label: 'Protect mulch / pests',    bonusKg: 20 },
+      { id: 'photo',  label: 'Share growth photo (mock)',bonusKg: 20 },
+    ];
+
+    // Badges
+    const BADGES = [
+      { id: 'first_log',  name: 'First Log',                rule: (ctx)=> ctx.totalLogs>=1 },
+      { id: 'ten_logs',   name: '10 Logs',                  rule: (ctx)=> ctx.totalLogs>=10 },
+      { id: 'under_budget', name: 'Budget Ninja',           rule: (ctx)=> ctx.monthTotal>0 && ctx.monthTotal<=ctx.budget },
+      { id: 'transit_hero', name: 'Transit Hero',           rule: (ctx)=> ctx.transport.bus_km>0 || ctx.transport.rail_km>0 },
+      { id: 'veg_choice',   name: 'Veg Choice',             rule: (ctx)=> ctx.food.veg_serving>0 },
+      { id: 'streak_7',     name: '7-Day Streak',           rule: (ctx)=> ctx.streak>=7 },
+      { id: 'csv_pro',      name: 'CSV Pro',                rule: (ctx)=> ctx.csvImported },
+      { id: 'tree_5',       name: 'Seedling Planter (5)',   rule: (ctx)=> ctx.treeCount>=5 },
+      { id: 'tree_10',      name: 'Forest Guardian (10)',   rule: (ctx)=> ctx.treeCount>=10 },
+      { id: 'tree_25',      name: 'Carbon Hero (25)',       rule: (ctx)=> ctx.treeCount>=25 },
+      { id: 'caretaker',    name: 'Tree Caretaker',         rule: (ctx)=> ctx.careDone>=1 },
+    ];
+
+    // ---------- Theme & UI helpers ----------
+    function useTheme(){
+      const [dark, setDark] = useState(false);
+      const ACCENT = dark ? '#34d399' : '#10b981';
+      const BG     = dark ? '#0b1220' : '#f8fafc';
+      const CARD   = dark ? '#0f172a' : '#ffffff';
+      const BORDER = dark ? '#1f2937' : '#e5e7eb';
+      const TEXT_MUTE = dark ? '#9ca3af' : '#6b7280';
+      const TEXT   = dark ? '#e5e7eb' : '#111827';
+      return {dark,setDark,ACCENT,BG,CARD,BORDER,TEXT_MUTE,TEXT};
+    }
+
+    const H = ({children, style}) => <h2 style={{margin:"8px 0", fontSize:18, fontWeight:700, ...style}}>{children}</h2>;
+
+    function Button({children, onClick, small, outline, theme}){
+      const {ACCENT, BG, TEXT} = theme;
+      return (
+        <button onClick={onClick} style={{
+          padding: small?"6px 10px":"9px 14px",
+          borderRadius:12,
+          border: outline?`1px solid rgba(0,0,0,.08)`:'1px solid transparent',
+          background: outline? BG : ACCENT,
+          color: outline? TEXT : '#ffffff',
+          cursor:'pointer',
+          boxShadow: outline? 'none' : '0 10px 22px rgba(16,185,129,.25)',
+          transition:'transform .12s ease, box-shadow .2s ease',
+          transform:'translateY(0)'
+        }} onMouseDown={(e)=>{e.currentTarget.style.transform='translateY(1px)';}} onMouseUp={(e)=>{e.currentTarget.style.transform='translateY(0)';}}>{children}</button>
+      );
+    }
+
+    function Card({children, style, theme}){
+      const {CARD,BORDER,TEXT} = theme;
+      return (
+        <div style={{background:CARD, color:TEXT, border:`1px solid ${BORDER}`, borderRadius:18, padding:16, boxShadow:'0 10px 26px rgba(0,0,0,.06)', transition:'transform .2s ease, box-shadow .2s ease', ...style}}
+             onMouseEnter={(e)=>{e.currentTarget.style.transform='translateY(-2px)';}}
+             onMouseLeave={(e)=>{e.currentTarget.style.transform='translateY(0)';}}>
+          {children}
+        </div>
+      );
+    }
+
+    function Row({cols="1fr 1fr", gap=12, children, style}){ return <div style={{display:"grid", gridTemplateColumns: cols, gap, alignItems:"center", ...style}}>{children}</div>; }
+
+    function Input(props){ return <input {...props} style={{padding:10, border:"1px solid #d1d5db", borderRadius:12}}/>; }
+    function Select(props){ return <select {...props} style={{padding:10, border:"1px solid #d1d5db", borderRadius:12}}/>; }
+    function Checkbox({checked, onChange}){ return <input type="checkbox" checked={checked} onChange={onChange} style={{width:16,height:16, accentColor:'#10b981'}}/>; }
+
+    // Fancy ring for budget used
+    function EcoRing({percent=0, size=110, theme}){
+      const p = Math.max(0, Math.min(100, percent));
+      const {ACCENT} = theme;
+      const ring = `conic-gradient(${ACCENT} ${p}%, rgba(0,0,0,.08) ${p}% 100%)`;
+      return (
+        <div style={{width:size, height:size, borderRadius:'50%', background:ring, display:'grid', placeItems:'center'}}>
+          <div style={{width:size-20, height:size-20, borderRadius:'50%', background:'white', display:'grid', placeItems:'center'}}>
+            <div style={{fontWeight:800}}>{p}%</div>
+          </div>
+        </div>
+      );
+    }
+
+    // ---------- Core Components ----------
+    function Stat({title, value, sub, theme}){
+      return (
+        <Card theme={theme}>
+          <div style={{fontSize:14, color:theme.TEXT_MUTE}}>{title}</div>
+          <div style={{fontSize:26, fontWeight:800, background:`linear-gradient(90deg, ${theme.ACCENT}, #60a5fa)`, WebkitBackgroundClip:'text', color:'transparent'}}>{value}</div>
+          {sub && <div style={{fontSize:12, color:theme.TEXT_MUTE}}>{sub}</div>}
+        </Card>
+      );
+    }
+
+    function ActivityRow({row, onDelete, theme}){
+      return (
+        <div style={{display:"grid", gridTemplateColumns:"80px 1fr 1fr 100px 80px", gap:8, padding:"8px 0", borderBottom:`1px solid ${theme.BORDER}`, fontSize:13}}>
+          <div>{row.date}</div>
+          <div style={{textTransform:"capitalize"}}>{row.category.replace('_',' ')} · {row.subtype}</div>
+          <div>{row.qty} {row.unit}{row.note ? ` — ${row.note}`:''}</div>
+          <div style={{textAlign:"right"}}>{row.kgco2e} kg</div>
+          <div style={{textAlign:"right"}}><Button small outline onClick={()=>onDelete(row.id)} theme={theme}>Remove</Button></div>
+        </div>
+      );
+    }
+
+    function AddActivity({onAdd, theme}){
+      const [category,setCategory] = useState("transport");
+      const [subtype,setSubtype]   = useState("car_km");
+      const [qty,setQty]           = useState(10);
+      const [unit,setUnit]         = useState("km");
+      const [note,setNote]         = useState("");
+
+      useEffect(()=>{
+        if(category==='transport'){ setSubtype('car_km'); setUnit('km'); setQty(10); }
+        if(category==='energy'){    setSubtype('electricity_kwh'); setUnit('kWh'); setQty(5); }
+        if(category==='food'){      setSubtype('beef_serving');    setUnit('serving'); setQty(1); }
+        if(category==='purchase'){  setSubtype('electronics_usd'); setUnit('$'); setQty(100); }
+      },[category]);
+
+      const factor = useMemo(()=>{ const t = EMISSION_FACTORS[category]; return t? t[subtype] || 0 : 0; },[category, subtype]);
+      const est = +(Number(qty||0) * factor).toFixed(2);
+
+      // tiny emoji confetti
+      const popConfetti = (emojis=['🌿','✨','🍃'])=>{
+        const root = document.body; const bits = 24;
+        for(let i=0;i<bits;i++){
+          const s = document.createElement('span');
+          s.textContent = emojis[Math.floor(Math.random()*emojis.length)];
+          Object.assign(s.style, {position:'fixed', left:Math.random()*100+'vw', top:'-20px', fontSize:(14+Math.random()*18)+'px', zIndex:9999, pointerEvents:'none', animation:`fall 1400ms ease-in forwards`, transform:`translateY(0)`});
+          root.appendChild(s); setTimeout(()=> root.removeChild(s), 1600);
+        }
+      };
+
+      return (
+        <Card theme={theme}>
+          <H>Quick add activity</H>
+          <Row cols="repeat(5, 1fr)" gap={8}>
+            <Select value={category} onChange={e=>setCategory(e.target.value)}>
+              <option value="transport">Transport</option>
+              <option value="energy">Home Energy</option>
+              <option value="food">Food</option>
+              <option value="purchase">Purchases</option>
+            </Select>
+            <Select value={subtype} onChange={e=>setSubtype(e.target.value)}>
+              {Object.keys(EMISSION_FACTORS[category]||{}).map(k=> <option key={k} value={k}>{k}</option>)}
+            </Select>
+            <Input type="number" value={qty} onChange={e=>setQty(e.target.value)} placeholder="Quantity"/>
+            <Input value={unit} onChange={e=>setUnit(e.target.value)} placeholder="Unit"/>
+            <Button onClick={()=> { onAdd({ id: uuid(), date: todayStr(), category, subtype, qty: Number(qty), unit, note, kgco2e: est }); popConfetti(); }} theme={theme}>Add</Button>
+          </Row>
+          <div style={{marginTop:8, fontSize:12, color:theme.TEXT_MUTE}}>Est: <b style={{color:theme.TEXT}}>{est} kg CO₂e</b></div>
+          <div style={{marginTop:8}}>
+            <Input value={note} onChange={e=>setNote(e.target.value)} placeholder="Optional note (e.g., receipt, purpose)"/>
+          </div>
+        </Card>
+      );
+    }
+
+    function Importers({onBulkAdd, onCSVImported, theme}){
+      const handleCSV = async (file) => {
+        const text = await file.text();
+        const rows = parseCSV(text);
+        const mapped = rows.map((r)=>{
+          const amt = Number(r.amount || r.Amount || r["Transaction Amount"] || r["Amount (USD)"] || 0);
+          const desc = r.description || r.Description || r.Memo || r.Merchant || "Purchase";
+          const kg = +(Math.abs(amt) * EMISSION_FACTORS.purchase.apparel_usd).toFixed(2);
+          return { id: uuid(), date: r.date || r.Date || todayStr(), category:'purchase', subtype:'apparel_usd', qty: Math.abs(amt), unit:'$', note: desc, kgco2e: kg };
+        });
+        onBulkAdd(mapped);
+        onCSVImported?.();
+      };
+
+      return (
+        <Card theme={theme}>
+          <H>Imports (CSV)</H>
+          <div style={{display:"flex", gap:8, alignItems:"center", flexWrap:"wrap"}}>
+            <label style={{border:`1px dashed ${theme.BORDER}`, padding:"8px 12px", borderRadius:12, cursor:"pointer"}}>
+              <input type="file" accept=".csv" style={{display:"none"}} onChange={(e)=> e.target.files?.[0] && handleCSV(e.target.files[0]) }/>
+              Upload bank/export CSV
+            </label>
+            <div style={{fontSize:12, color:theme.TEXT_MUTE}}>Maps amount → purchase emissions (demo)</div>
+          </div>
+        </Card>
+      );
+    }
+
+    function BadgeShelf({earnedMap, theme}){
+      return (
+        <Card theme={theme}>
+          <H>Badges</H>
+          <div style={{display:"grid", gridTemplateColumns:"repeat(3, 1fr)", gap:8}}>
+            {BADGES.map(b=>{
+              const earned = !!earnedMap[b.id];
+              return (
+                <div key={b.id} style={{padding:10, border:`1px solid ${theme.BORDER}`, borderRadius:12, background: earned? 'linear-gradient(135deg,#fef3c7,#fde68a)' : (theme.dark?'#111827':'#f3f4f6'), opacity: earned?1:0.9}}>
+                  <div style={{fontSize:13, fontWeight:700}}>{b.name}</div>
+                  <div style={{fontSize:11, color:theme.TEXT_MUTE}}>{earned? 'Earned ✔' : 'Locked'}</div>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      );
+    }
+
+    function WeeklyChallenge({challenge, onSpin, onDone, theme}){
+      const weekStart = startOfWeek();
+      const active = challenge && challenge.weekStart===weekStart ? challenge : null;
+      return (
+        <Card theme={theme}>
+          <H>Weekly Challenge</H>
+          {!active && (
+            <Row cols="1fr auto"><div>No challenge yet this week.</div><Button small onClick={onSpin} theme={theme}>Spin one</Button></Row>
+          )}
+          {active && (
+            <Row cols="1fr auto" style={{marginTop:6}}>
+              <div style={{fontWeight:700}}>{active.title}</div>
+              {!active.done ? <Button small onClick={onDone} theme={theme}>Mark done</Button> : <div style={{color:"#059669", fontWeight:700}}>Completed ✔</div>}
+            </Row>
+          )}
+          <div style={{fontSize:12, color:theme.TEXT_MUTE, marginTop:6}}>New challenge every Monday. Completing grants a badge opportunity.</div>
+        </Card>
+      );
+    }
+
+    function TreeRewards({monthTotal, budget, care, onToggleCare, onSponsor, theme}){
+      const weekStart = startOfWeek();
+      const careTasks = CARE_TASKS.map(t=> ({...t, done: care?.weekStart===weekStart ? !!care.tasks[t.id] : false }));
+      const bonusKg = careTasks.reduce((s,t)=> s + (t.done? t.bonusKg : 0), 0);
+      const savingsKg = Math.max(0, budget - monthTotal);
+      const totalKgCredit = savingsKg + bonusKg;
+      const trees = Math.floor(totalKgCredit / TREE_KG_PER_TREE);
+      const progress = totalKgCredit % TREE_KG_PER_TREE;
+      const pct = Math.round((progress / TREE_KG_PER_TREE) * 100);
+      return (
+        <Card theme={theme}>
+          <H>Tree Rewards</H>
+          <Row cols="1fr auto">
+            <div>
+              <div style={{fontSize:18, fontWeight:800}}>{trees} trees earned</div>
+              <div style={{fontSize:12, color:theme.TEXT_MUTE}}>{fmt(totalKgCredit)} kg credit · {fmt(TREE_KG_PER_TREE - Math.floor(progress))} kg to next tree</div>
+            </div>
+            <Button small onClick={onSponsor} theme={theme}>Sponsor a real tree</Button>
+          </Row>
+          <div style={{height:10, borderRadius:8, background:'#e5e7eb', overflow:'hidden', marginTop:8}}>
+            <div style={{height:10, width:`${pct}%`, background:theme.ACCENT, transition:'width .6s ease'}}/>
+          </div>
+          <div style={{fontSize:12, color:theme.TEXT_MUTE, marginTop:6}}>1 tree / {TREE_KG_PER_TREE} kg saved vs budget + care bonuses.</div>
+          <div style={{marginTop:8, fontWeight:700}}>Care for your forest (weekly):</div>
+          <div style={{display:"grid", gap:6, marginTop:6}}>
+            {careTasks.map(t=> (
+              <label key={t.id} style={{display:'flex', justifyContent:'space-between', alignItems:'center', padding:8, border:`1px solid ${theme.BORDER}`, borderRadius:10, background: t.done? '#ecfdf5' : 'transparent'}}>
+                <span>{t.label} <span style={{fontSize:11, color:theme.TEXT_MUTE}}>(+{t.bonusKg} kg)</span></span>
+                <Checkbox checked={t.done} onChange={()=> onToggleCare(t.id, !t.done)} />
+              </label>
+            ))}
+          </div>
+        </Card>
+      );
+    }
+
+    // ===== AI Carbon Forecasting (local heuristic) =====
+    function ForecastCard({activities, budget, theme}){
+      const [forecast, setForecast] = useState(null);
+      const [advice, setAdvice] = useState("");
+
+      const runForecast = () => {
+        const today = new Date();
+        const last14 = activities.filter(a=> (today - isoToDate(a.date)) <= 14*24*3600*1000);
+        const total14 = last14.reduce((s,a)=> s+a.kgco2e, 0);
+        const base = last14.length? total14/14 : (activities.reduce((s,a)=>s+a.kgco2e,0)/(Math.max(activities.length,1)));
+
+        const transportShare = (()=>{
+          const t = activities.filter(a=>a.category==='transport').reduce((s,a)=>s+a.kgco2e,0);
+          const tot = activities.reduce((s,a)=>s+a.kgco2e,0) || 1;
+          return Math.min(0.4, t/tot); // cap 40%
+        })();
+        const multipliers = [1+0.05*transportShare,1+0.07*transportShare,1+0.09*transportShare,1+0.09*transportShare,1+0.06*transportShare,0.95,0.9];
+
+        const out=[]; let sum=0;
+        for(let i=0;i<7;i++){
+          const m = multipliers[i%7];
+          const jitter = 1 + (Math.random()-0.5)*0.12;
+          const kg = Math.max(0, +(base*m*jitter).toFixed(2));
+          out.push({day: `Day ${i+1}`, kg});
+          sum+=kg;
+        }
+
+        setForecast(out);
+        const weekTotal = +sum.toFixed(2);
+        const weeklyBudget = (budget||0)/4; // rough split
+        let tip = "This week looks moderate. Try 2 public-transit trips and 1 plant-based day.";
+        if(weekTotal > weeklyBudget*1.2) tip = "Forecast is high vs budget. Consider car-free days, off-peak laundry, and veg swaps.";
+        if(weekTotal < weeklyBudget*0.8) tip = "You’re trending under budget — great! Lock it in with a transit challenge and LED swap.";
+        setAdvice(`${weekTotal} kg for next 7 days. ${tip}`);
+      };
+
+      return (
+        <Card theme={theme}>
+          <H>🔮 AI Carbon Forecast (7 days)</H>
+          <Row cols="auto auto auto" gap={8}>
+            <Button onClick={runForecast} theme={theme}>Run AI Forecast</Button>
+            <div style={{fontSize:12, color:theme.TEXT_MUTE}}>Uses your last 14 days to predict and coach.</div>
+          </Row>
+          {forecast && (
+            <div style={{marginTop:8, fontSize:13}}>
+              {forecast.map(f=> (
+                <div key={f.day} style={{display:'grid', gridTemplateColumns:'90px 1fr 60px', gap:8, alignItems:'center', margin:'4px 0'}}>
+                  <div style={{color:theme.TEXT_MUTE}}>{f.day}</div>
+                  <div style={{height:8, background:'#e5e7eb', borderRadius:8, overflow:'hidden'}}>
+                    <div style={{height:8, width:`${Math.min(100, Math.round((f.kg / (budget||1))*100))}%`, background:'#60a5fa', transition:'width .5s ease'}}/>
+                  </div>
+                  <div style={{textAlign:'right'}}>{fmt(f.kg)} kg</div>
+                </div>
+              ))}
+              <div style={{marginTop:8, fontSize:12}}><b>AI Advice:</b> {advice}</div>
+            </div>
+          )}
+        </Card>
+      );
+    }
+
+    // ===== AI-Generated Sustainability Plan =====
+    function SustainabilityPlanCard({activities, budget, theme}){
+      const [plan, setPlan] = useState(null);
+      const genPlan = () => {
+        const totals = activities.reduce((acc,a)=>{ acc[a.category]=(acc[a.category]||0)+a.kgco2e; return acc; },{});
+        const top = Object.entries(totals).sort((a,b)=>b[1]-a[1])[0]?.[0] || 'energy';
+        const ideas = [];
+        if(top==='transport') ideas.push("🚲 Replace 2 short car trips with cycling or bus.");
+        if(top==='energy')    ideas.push("💡 Shift laundry to off-peak; adopt cold-wash.");
+        if(top==='food')      ideas.push("🥗 Try 3 plant-based meals this week.");
+        if(top==='purchase')  ideas.push("🛍️ Pause non-essential buys; prefer refurbished.");
+        ideas.push("🌳 Water saplings and upload a growth photo for bonus tree credit.");
+        ideas.push("🔁 Set a weekly reminder to review your footprint.");
+        const weeklyBudget = Math.max(1, (budget||1)/4);
+        const target = Math.round(weeklyBudget*0.9);
+        setPlan({target, items: ideas});
+      };
+      return (
+        <Card theme={theme}>
+          <H>🤖 AI-Generated Sustainability Plan</H>
+          <Row cols="auto auto" gap={8}>
+            <Button onClick={genPlan} theme={theme}>Generate Plan</Button>
+            <div style={{fontSize:12, color:theme.TEXT_MUTE}}>Personalized tips from your top emission category.</div>
+          </Row>
+          {plan && (
+            <div style={{marginTop:8, fontSize:14}}>
+              <div style={{marginBottom:6}}><b>Weekly Target:</b> ~{plan.target} kg CO₂e</div>
+              <ul style={{marginTop:0, paddingLeft:18}}>
+                {plan.items.map((it,i)=> <li key={i} style={{margin:'6px 0'}}>{it}</li>)}
+              </ul>
+              <div style={{fontSize:12, color:theme.TEXT_MUTE}}>Complete 3/5 to unlock a badge in the next release.</div>
+            </div>
+          )}
+        </Card>
+      );
+    }
+
+    // ===== Forest growth animation =====
+    function ForestPanel({treeCount, theme}){
+      const rows = Math.min(5, Math.floor(treeCount/3)+1);
+      const cols = Math.min(10, Math.max(3, Math.floor(treeCount/rows)||1));
+      const total = Math.min(50, treeCount);
+      const trees = Array.from({length: total}).map((_,i)=> i);
+      return (
+        <Card theme={theme}>
+          <H>🌳 Your Forest</H>
+          <div style={{display:'grid', gridTemplateColumns:`repeat(${cols}, 1fr)`, gap:6, minHeight:64}}>
+            {trees.map((i)=> (
+              <div key={i} style={{textAlign:'center', transform:'translateY(10px)', animation:'pop 460ms ease forwards', animationDelay:`${(i%cols)*40}ms`}}>
+                <span role="img" aria-label="tree">{i%5===0?'🌴':(i%3===0?'🌲':'🌳')}</span>
+              </div>
+            ))}
+          </div>
+          <style>{`@keyframes pop{from{opacity:.2; transform:scale(.8) translateY(10px)} to{opacity:1; transform:scale(1) translateY(0)}}`}</style>
+          <div style={{fontSize:12, color:theme.TEXT_MUTE, marginTop:6}}>Each tree = 1 earned reward tree.</div>
+        </Card>
+      );
+    }
+
+    // ===== Quests =====
+    function QuestsCard({theme}){
+      const today = todayStr();
+      const [quests, setQuests] = useState(()=>{
+        const cur = JSON.parse(localStorage.getItem(QUEST_KEY) || "null");
+        if(!cur || cur.date!==today) return {date: today, tasks:{carFree:false, plantMeal:false, offPeak:false}};
+        return cur;
+      });
+      useEffect(()=>{ localStorage.setItem(QUEST_KEY, JSON.stringify(quests)); },[quests]);
+      const toggle = (k)=> setQuests(prev=> ({...prev, tasks:{...prev.tasks, [k]: !prev.tasks[k]}}));
+      const doneCount = Object.values(quests.tasks).filter(Boolean).length;
+      return (
+        <Card theme={theme}>
+          <H>📅 Daily Streak Quests</H>
+          <div style={{display:'grid', gap:8}}>
+            <label style={{display:'flex', justifyContent:'space-between', alignItems:'center'}}>
+              <span>🚶 Car-free short trip</span>
+              <Checkbox checked={quests.tasks.carFree} onChange={()=>toggle('carFree')}/>
+            </label>
+            <label style={{display:'flex', justifyContent:'space-between', alignItems:'center'}}>
+              <span>🥗 One plant-based meal</span>
+              <Checkbox checked={quests.tasks.plantMeal} onChange={()=>toggle('plantMeal')}/>
+            </label>
+            <label style={{display:'flex', justifyContent:'space-between', alignItems:'center'}}>
+              <span>⏱️ Off-peak laundry/device</span>
+              <Checkbox checked={quests.tasks.offPeak} onChange={()=>toggle('offPeak')}/>
+            </label>
+          </div>
+          <div style={{marginTop:8, fontSize:13}}>Stamps: {Array.from({length:doneCount}).map((_,i)=> <span key={i}>✅</span>)}</div>
+          <div style={{fontSize:12, color:theme.TEXT_MUTE}}>Complete all 3 for a perfect-day streak ⭐</div>
+        </Card>
+      );
+    }
+
+    // ===== Share Card Export =====
+    function ShareCardExporter({stats, theme}){
+      const canvasRef = useRef(null);
+      const makeImage = () => {
+        const c = canvasRef.current; const ctx = c.getContext('2d');
+        const W=700, H=360; c.width=W; c.height=H;
+        // background
+        ctx.fillStyle = theme.dark? '#0f172a' : '#ffffff'; ctx.fillRect(0,0,W,H);
+        // border
+        ctx.strokeStyle = theme.ACCENT; ctx.lineWidth=3; ctx.strokeRect(6,6,W-12,H-12);
+        // title
+        ctx.fillStyle = theme.dark? '#e5e7eb':'#111827'; ctx.font='bold 28px system-ui, Arial';
+        ctx.fillText('🌿 Carbon Win Card', 22, 48);
+        ctx.font='16px system-ui, Arial';
+        ctx.fillStyle = '#6b7280'; ctx.fillText('Built in the Hackathon', 24, 75);
+        // metrics
+        ctx.fillStyle = theme.dark? '#e5e7eb':'#111827'; ctx.font='bold 20px system-ui, Arial';
+        ctx.fillText(`This month: ${fmt(stats.monthTotal)} kg`, 24, 120);
+        ctx.fillText(`Budget: ${fmt(stats.budget)} kg`, 24, 150);
+        ctx.fillText(`Budget used: ${Math.min(100, Math.round((stats.monthTotal / (stats.budget||1)) * 100))}%`, 24, 180);
+        ctx.fillText(`Trees earned: ${stats.trees}`, 24, 210);
+        ctx.fillText(`Streak: ${stats.streak} days`, 24, 240);
+        // mini-forest
+        let x=420, y=120; const n = Math.min(20, stats.trees);
+        for(let i=0;i<n;i++){
+          const emoji = i%5===0?'🌴':(i%3===0?'🌲':'🌳');
+          ctx.font='28px serif'; ctx.fillText(emoji, x + (i%5)*42, y + Math.floor(i/5)*40);
+        }
+        // footer
+        ctx.font='14px system-ui, Arial'; ctx.fillStyle = '#6b7280'; ctx.fillText('Track, reduce, and compete — privacy-first & science-based.', 22, H-24);
+        // download
+        const url = c.toDataURL('image/png');
+        const a = document.createElement('a'); a.href=url; a.download='carbon-win-card.png'; a.click();
+      };
+
+      return (
+        <Card theme={theme}>
+          <H>📣 Share your win</H>
+          <Row cols="auto 1fr" gap={12}>
+            <Button onClick={makeImage} theme={theme}>Export PNG</Button>
+            <div style={{fontSize:12, color:theme.TEXT_MUTE}}>Generates a social card with your current stats and mini-forest.</div>
+          </Row>
+          <canvas ref={canvasRef} style={{display:'none'}}/>
+        </Card>
+      );
+    }
+
+    function NudgeBar({activities, theme}){
+      const [hidden, setHidden] = useState(false);
+      if(hidden) return null;
+      const hour = new Date().getHours();
+      const tip = (()=>{
+        if(hour>=7 && hour<=10) return 'Morning is clean & cool: consider a short walk/bike for errands 🚶‍♀️🚲';
+        if(hour>=18 && hour<=22) return 'Evening tip: off-peak laundry saves carbon and money ⏱️';
+        const hasBeef = activities.some(a=> a.category==='food' && a.subtype==='beef_serving');
+        if(hasBeef) return 'Swap beef with lentils once this week — huge carbon win 🥣';
+        const manyCar = activities.filter(a=>a.category==='transport' && a.subtype==='car_km').length;
+        if(manyCar>=3) return 'Try one bus/rail trip to earn a Transit badge 🚌';
+        return 'Tiny wins add up — add one low-carbon action today 🌱';
+      })();
+      return (
+        <div style={{background: theme.dark? '#064e3b':'#ecfdf5', border:`1px solid ${theme.dark?'#10b981':'#a7f3d0'}`, color: theme.dark? '#a7f3d0':'#065f46', padding:10, borderRadius:12, fontSize:13, display:'flex', justifyContent:'space-between', alignItems:'center'}}>
+          <span>{tip}</span>
+          <button onClick={()=>setHidden(true)} style={{marginLeft:12, border:'none', background:'transparent', cursor:'pointer', color:'inherit'}}>✖</button>
+        </div>
+      );
+    }
+
+    function CarbonFootprintTracker(){
+      const theme = useTheme();
+      const {dark,setDark,BG,TEXT,TEXT_MUTE,BORDER} = theme;
+
+      // start with NO data
+      const [activities, setActivities] = useState(()=> JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"));
+      const [budget, setBudget] = useState(150); // monthly kg CO2e budget (editable)
+      const [team] = useState({ name: "Hackathon Heroes", baseline: 320 });
+
+      // Fun Pack state
+      const [streak, setStreak] = useState(JSON.parse(localStorage.getItem(STREAK_KEY) || JSON.stringify({count:0, last:null})));
+      const [badges, setBadges] = useState(JSON.parse(localStorage.getItem(BADGES_KEY) || "{}"));
+      const [challenge, setChallenge] = useState(JSON.parse(localStorage.getItem(CHALLENGE_KEY) || "null"));
+      const [care, setCare] = useState(()=>{
+        const cur = JSON.parse(localStorage.getItem(CARE_KEY) || "null"); const ws = startOfWeek();
+        if(!cur || cur.weekStart!==ws) return { weekStart: ws, tasks: {} };
+        return cur;
+      });
+      const [toast, setToast] = useState("");
+
+      // persists
+      useEffect(()=>{ localStorage.setItem(STORAGE_KEY, JSON.stringify(activities)); },[activities]);
+      useEffect(()=>{ localStorage.setItem(STREAK_KEY, JSON.stringify(streak)); },[streak]);
+      useEffect(()=>{ localStorage.setItem(BADGES_KEY, JSON.stringify(badges)); },[badges]);
+      useEffect(()=>{ if(challenge) localStorage.setItem(CHALLENGE_KEY, JSON.stringify(challenge)); },[challenge]);
+      useEffect(()=>{ if(care) localStorage.setItem(CARE_KEY, JSON.stringify(care)); },[care]);
+
+      const totals = useMemo(()=>{
+        const byCat = {}; let total = 0; const transport = {bus_km:0, rail_km:0}; const food = {veg_serving:0};
+        activities.forEach(a=>{
+          byCat[a.category] = (byCat[a.category]||0) + a.kgco2e; total += a.kgco2e;
+          if(a.category==='transport' && transport[a.subtype]!==undefined) transport[a.subtype]+=a.qty;
+          if(a.category==='food' && food[a.subtype]!==undefined) food[a.subtype]+=a.qty;
+        });
+        const series = Object.entries(byCat).map(([k,v])=> ({ name: (CATEGORY_META[k]?.label)||k, value: +v.toFixed(2) }));
+        const monthPrefix = new Date().toISOString().slice(0,7);
+        const monthTotal = +activities.filter(a=>a.date.startsWith(monthPrefix)).reduce((s,a)=>s+a.kgco2e,0).toFixed(2);
+        return { total: +total.toFixed(2), byCat: series, monthTotal, transport, food };
+      },[activities]);
+
+      const showToast = (msg) => { setToast(msg); setTimeout(()=> setToast(""), 1500); };
+
+      const bumpStreak = () => {
+        const t = todayStr();
+        if(!streak.last){ setStreak({count:1, last:t}); return; }
+        const last = isoToDate(streak.last), today = isoToDate(t);
+        const diffDays = Math.round((today - last)/(1000*60*60*24));
+        if(diffDays===0){ setStreak({count:streak.count, last:t}); }
+        else if(diffDays===1){ setStreak({count:streak.count+1, last:t}); }
+        else { setStreak({count:1, last:t}); }
+      };
+
+      const computeTreeContext = (monthTotalVal=totals.monthTotal, careObj=care) => {
+        const weekStart = startOfWeek();
+        const bonusKg = CARE_TASKS.reduce((s,t)=> s + ((careObj.weekStart===weekStart && careObj.tasks[t.id])? t.bonusKg : 0), 0);
+        const savingsKg = Math.max(0, budget - monthTotalVal);
+        const totalKgCredit = savingsKg + bonusKg;
+        const treeCount = Math.floor(totalKgCredit / TREE_KG_PER_TREE);
+        const careDone = Object.values(careObj.tasks||{}).filter(Boolean).length;
+        return { treeCount, careDone };
+      };
+
+      const awardEarnedBadges = (ctx) => {
+        const newly = {...badges}; BADGES.forEach(b=>{ if(!newly[b.id] && b.rule(ctx)) newly[b.id]=true; }); setBadges(newly);
+      };
+
+      const add = (row) => {
+        setActivities(prev=>{ const next=[row, ...prev]; bumpStreak();
+          if((row.category==='transport' && (row.subtype==='bus_km' || row.subtype==='rail_km')) || (row.category==='food' && row.subtype==='veg_serving')){ showToast('Nice low-carbon choice!'); }
+          const ctxExtra = computeTreeContext(totals.monthTotal + row.kgco2e);
+          const ctx = { totalLogs: next.length, monthTotal: totals.monthTotal + row.kgco2e, budget, transport: {...totals.transport, [row.subtype]: (totals.transport[row.subtype]||0) + (row.category==='transport'?row.qty:0)}, food: {...totals.food, [row.subtype]: (totals.food[row.subtype]||0) + (row.category==='food'?row.qty:0)}, streak: streak.count+1, csvImported: !!badges['csv_pro'], ...ctxExtra };
+          awardEarnedBadges(ctx); return next; });
+      };
+
+      const bulk = (rows) => {
+        setActivities(prev=>{ const next=[...rows, ...prev]; const addedKg = rows.reduce((s,r)=>s+r.kgco2e,0);
+          const ctxExtra = computeTreeContext(totals.monthTotal + addedKg);
+          const ctx = { totalLogs: next.length, monthTotal: totals.monthTotal + addedKg, budget, transport: totals.transport, food: totals.food, streak: streak.count, csvImported: true, ...ctxExtra };
+          awardEarnedBadges(ctx); return next; });
+      };
+
+      const del = (id) => setActivities(prev=> prev.filter(x=> x.id!==id));
+
+      const spinChallenge = () => { const weekStart = startOfWeek(); const pick = ['One car-free day','Meatless Monday','Do laundry after 9pm','Take public transit twice','Replace one flight with rail (demo)','Cut standby power (unplug 3 devices)','Cold-wash clothes this week'][Math.floor(Math.random()*7)]; setChallenge({ title: pick, weekStart, done: false }); showToast('Challenge ready'); };
+      const completeChallenge = () => { if(!challenge) return; setChallenge({...challenge, done:true}); showToast('Challenge completed!'); };
+
+      const toggleCare = (id, done) => {
+        const ws = startOfWeek();
+        setCare(prev=>{ const base = (!prev || prev.weekStart!==ws)? { weekStart: ws, tasks: {} } : prev; const next = { ...base, tasks: { ...base.tasks, [id]: done } };
+          const ctxExtra = computeTreeContext(totals.monthTotal, next);
+          const ctx = { totalLogs: activities.length, monthTotal: totals.monthTotal, budget, transport: totals.transport, food: totals.food, streak: streak.count, csvImported: !!badges['csv_pro'], ...ctxExtra };
+          awardEarnedBadges(ctx); if(done) showToast('Tree care recorded!'); return next; });
+      };
+
+      const sponsorTree = () => { alert('This would open a partner checkout (e.g., One Tree Planted / Ecologi) prefilled with your trees.'); };
+
+      // Tree context for forest and share card
+      const treeCtx = computeTreeContext();
+
+      const teamReduction = Math.max(0, Math.round((1 - (totals.total / 320)) * 100));
+
+      return (
+        <div style={{minHeight:'100vh', background:BG, color:TEXT, padding:16, position:'relative', overflow:'hidden'}}>
+          {[...Array(6)].map((_,i)=>(<span key={i} className="leaf" style={{left: (i*15+Math.random()*10)+'%', animationDuration:(10+i*1.1)+'s'}}>{i%2? '🍃':'🍂'}</span>))}
+
+          <div style={{maxWidth:1100, margin:"0 auto", display:"grid", gap:16}}>
+            {/* Header */}
+            <div style={{display:"flex", justifyContent:"space-between", alignItems:"center", gap:12, flexWrap:"wrap"}}>
+              <div>
+                <div style={{fontSize:28, fontWeight:900, background:`linear-gradient(90deg, ${theme.ACCENT}, #60a5fa)`, WebkitBackgroundClip:'text', color:'transparent'}}>🌿 Carbon Footprint Tracker</div>
+                <div style={{fontSize:13, color:TEXT_MUTE}}>Track, reduce, and compete — privacy-first & science-based.</div>
+              </div>
+              <div style={{display:"flex", gap:8, alignItems:"center"}}>
+                <Input type="number" value={budget} onChange={e=>setBudget(Number(e.target.value||0))} style={{width:120}}/>
+                <div style={{fontSize:12, color:TEXT_MUTE}}>Monthly budget (kg CO₂e)</div>
+                <Button outline onClick={()=>setDark(v=>!v)} theme={theme}>{dark? 'Light mode':'Dark mode'}</Button>
+              </div>
+            </div>
+
+            {/* Nudge Bar */}
+            <NudgeBar activities={activities} theme={theme}/>
+
+            {/* Top stats + Eco ring */}
+            <div style={{display:'grid', gridTemplateColumns:'220px repeat(3, 1fr)', gap:12, alignItems:'stretch'}}>
+              <Card theme={theme} style={{display:'grid', placeItems:'center'}}>
+                <div style={{display:'grid', placeItems:'center', gap:8}}>
+                  <EcoRing percent={Math.min(100, Math.round((totals.monthTotal / (budget||1)) * 100))} theme={theme}/>
+                  <div style={{fontSize:12, color:TEXT_MUTE}}>Budget used</div>
+                </div>
+              </Card>
+              <Stat title="This month" value={`${fmt(totals.monthTotal)} kg`} sub={`Budget: ${fmt(budget)} kg`} theme={theme}/>
+              <Stat title="Team reduction" value={`${teamReduction}%`} sub={`vs 320 kg baseline`} theme={theme}/>
+              <Stat title="Log streak" value={`${streak.count} days`} sub={streak.last?`Last: ${streak.last}`:'Start today!'} theme={theme}/>
+            </div>
+
+            {toast && <div className="toast-pop" style={{background: dark? '#064e3b':'#ecfdf5', border:`1px solid ${dark?'#10b981':'#a7f3d0'}`, color: dark? '#a7f3d0':'#065f46', padding:10, borderRadius:12, fontSize:13}}>{toast}</div>}
+
+            {/* Breakdown simple bars */}
+            <Card theme={theme}>
+              <H>Breakdown by category</H>
+              {totals.byCat.length === 0 && <div style={{color:TEXT_MUTE}}>No data yet.</div>}
+              <div style={{display:"grid", gridTemplateColumns:"1fr", gap:10}}>
+                {totals.byCat.map((c)=>{
+                  const pct = Math.round((c.value / Math.max(1, totals.total)) * 100);
+                  return (
+                    <div key={c.name} style={{border:`1px solid ${BORDER}`, borderRadius:12, padding:10}}>
+                      <Row cols="140px 1fr 70px" gap={10}>
+                        <div style={{fontWeight:700}}>{c.name}</div>
+                        <div style={{height:10, background:'#e5e7eb', borderRadius:8, overflow:'hidden', alignSelf:'center'}}>
+                          <div style={{height:10, width:`${pct}%`, background:theme.ACCENT, transition:'width .6s ease'}}/>
+                        </div>
+                        <div style={{textAlign:'right'}}>{fmt(c.value)} kg</div>
+                      </Row>
+                    </div>
+                  );
+                })}
+              </div>
+            </Card>
+
+            {/* Actions */}
+            <AddActivity onAdd={(r)=>setActivities(prev=>[r, ...prev])} theme={theme}/>
+            <Importers onBulkAdd={(rows)=>setActivities(prev=>[...rows, ...prev])} onCSVImported={()=>{}} theme={theme}/>
+
+            {/* Gamified / extras */}
+            <WeeklyChallenge challenge={challenge} onSpin={()=>{ const weekStart = startOfWeek(); const pick = ['One car-free day','Meatless Monday','Do laundry after 9pm','Take public transit twice','Replace one flight with rail (demo)','Cut standby power (unplug 3 devices)','Cold-wash clothes this week'][Math.floor(Math.random()*7)]; setChallenge({title:pick, weekStart, done:false}); }} onDone={()=> setChallenge(c=> c? {...c, done:true}:c)} theme={theme}/>
+            <TreeRewards monthTotal={totals.monthTotal} budget={budget} care={care} onToggleCare={toggleCare} onSponsor={sponsorTree} theme={theme}/>
+            <ForestPanel treeCount={computeTreeContext().treeCount} theme={theme}/>
+            <QuestsCard theme={theme}/>
+            <ShareCardExporter stats={{monthTotal: totals.monthTotal, budget, trees: computeTreeContext().treeCount, streak: streak.count}} theme={theme}/>
+
+            {/* Recent activities */}
+            <Card theme={theme}>
+              <H>Recent activities</H>
+              {activities.length===0 && <div style={{color:TEXT_MUTE}}>No entries yet.</div>}
+              {activities.map(a=> <ActivityRow key={a.id} row={a} onDelete={(id)=>setActivities(prev=> prev.filter(x=>x.id!==id))} theme={theme}/>)}
+            </Card>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<CarbonFootprintTracker/>);
+  </script>
+</body>
+</html>
